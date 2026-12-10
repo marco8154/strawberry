@@ -8,6 +8,8 @@ import pytest
 import strawberry
 from strawberry import relay
 from strawberry.directive import DirectiveLocation, DirectiveValue
+from strawberry.scalars import JSON
+from strawberry.schema.config import StrawberryConfig
 from strawberry.types.unset import UNSET
 
 
@@ -502,6 +504,123 @@ def test_each_request_gets_its_own_list_directive_argument_defaults():
         assert result.data == {"name": "jam ['base', 'added']"}
 
     assert str(schema) == printed_schema
+
+
+@pytest.mark.parametrize(
+    ("query", "variables"),
+    [
+        ("{ search(filter: {}) }", None),
+        ("query ($filter: Filter!) { search(filter: $filter) }", {"filter": {}}),
+    ],
+    ids=["inline", "variables"],
+)
+def test_each_request_gets_its_own_json_input_field_defaults(
+    query: str, variables: dict[str, object] | None
+):
+    @strawberry.input
+    class Filter:
+        options: JSON = strawberry.field(default_factory=lambda: {"tags": {"base": 1}})
+        items: list[JSON] = strawberry.field(
+            default_factory=lambda: [{"tags": {"base": 1}}]
+        )
+
+    @strawberry.type
+    class Query:
+        @strawberry.field
+        def search(self, filter: Filter) -> list[JSON]:
+            for value in (filter.options, filter.items[0]):
+                value["tags"]["added"] = value["tags"].get("added", 0) + 1
+
+            return [filter.options, *filter.items]
+
+    schema = strawberry.Schema(query=Query)
+    printed_schema = str(schema)
+
+    for _ in range(2):
+        result = schema.execute_sync(query, variable_values=variables)
+
+        assert not result.errors
+        assert result.data == {"search": [{"tags": {"base": 1, "added": 1}}] * 2}
+
+    assert str(schema) == printed_schema
+
+
+def test_each_request_gets_its_own_json_argument_defaults():
+    @strawberry.type
+    class Query:
+        @strawberry.field
+        def search(
+            self,
+            options: JSON = {"tags": {"base": 1}},  # noqa: B006
+            items: list[JSON] | None = [{"tags": {"base": 1}}],  # noqa: B006
+        ) -> list[JSON]:
+            assert items is not None
+
+            for value in (options, items[0]):
+                value["tags"]["added"] = value["tags"].get("added", 0) + 1
+
+            return [options, *items]
+
+    schema = strawberry.Schema(query=Query)
+    printed_schema = str(schema)
+
+    for _ in range(2):
+        result = schema.execute_sync("{ search }")
+
+        assert not result.errors
+        assert result.data == {"search": [{"tags": {"base": 1, "added": 1}}] * 2}
+
+    assert str(schema) == printed_schema
+
+
+def test_each_request_gets_its_own_remapped_builtin_scalar_list_defaults():
+    StrDict = strawberry.scalar(
+        name="StrDict", serialize=lambda v: v, parse_value=lambda v: v
+    )
+
+    @strawberry.type
+    class Query:
+        @strawberry.field
+        def search(self, items: list[str] = [{"base": 1}]) -> JSON:  # type: ignore[list-item]  # noqa: B006
+            items[0]["added"] = items[0].get("added", 0) + 1
+
+            return items
+
+    schema = strawberry.Schema(
+        query=Query, config=StrawberryConfig(scalar_map={str: StrDict})
+    )
+
+    for _ in range(2):
+        result = schema.execute_sync("{ search }")
+
+        assert not result.errors
+        assert result.data == {"search": [{"base": 1, "added": 1}]}
+
+
+def test_deeply_nested_json_values_are_copied():
+    @strawberry.type
+    class Query:
+        @strawberry.field
+        def depth(self, value: JSON) -> int:
+            depth = 0
+            while isinstance(value, (dict, list)):
+                value = value["a"] if isinstance(value, dict) else value[0]
+                depth += 1
+
+            return depth
+
+    schema = strawberry.Schema(query=Query)
+    value: object = 1
+    for index in range(5000):
+        value = {"a": value} if index % 2 else [value]
+
+    result = schema.execute_sync(
+        "query ($value: JSON!) { depth(value: $value) }",
+        variable_values={"value": value},
+    )
+
+    assert not result.errors
+    assert result.data == {"depth": 5000}
 
 
 def test_generic_input_instances_as_defaults():

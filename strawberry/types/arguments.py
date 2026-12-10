@@ -14,7 +14,7 @@ from typing import (
 
 from strawberry.annotation import StrawberryAnnotation
 from strawberry.exceptions import MultipleStrawberryArgumentsError, UnsupportedTypeError
-from strawberry.scalars import is_scalar
+from strawberry.scalars import ID, is_scalar
 from strawberry.types.base import (
     StrawberryList,
     StrawberryMaybe,
@@ -181,6 +181,71 @@ def _is_optional_leaf_type(
     return False
 
 
+_BUILTIN_SCALARS = (str, int, float, bool, ID)
+
+
+def _copy_containers(value: object) -> object:
+    """Copy the dicts and lists in a scalar value, like the ones of `JSON`.
+
+    graphql-core gives the same default to every request that omits the value,
+    so changes to its dicts and lists would leak into the next requests. Other
+    values, including subclasses of dict and list, are returned as they are.
+
+    The copy is made without recursion, so that deeply nested values sent by
+    clients don't hit the recursion limit.
+    """
+    if type(value) is not dict and type(value) is not list:
+        return value
+
+    root: list[object] = [value]
+    # pairs of (copy, original) whose items still have to be copied
+    stack: list[tuple[dict | list, dict | list]] = [(root, [value])]
+
+    while stack:
+        target, source = stack.pop()
+        items = source.items() if type(source) is dict else enumerate(source)
+
+        for key, item in items:
+            if type(item) is dict:
+                copy: dict | list = {}
+            elif type(item) is list:
+                copy = [None] * len(item)
+            else:
+                target[key] = item
+                continue
+
+            target[key] = copy
+            stack.append((copy, item))
+
+    return root[0]
+
+
+def _copy_leaf_list(
+    value: Iterable[object],
+    item_type: StrawberryType | type,
+    scalar_registry: Mapping[object, ScalarWrapper | ScalarDefinition],
+) -> list[object]:
+    """Copy a list of leaf values, see `_copy_containers`."""
+    from strawberry.schema.types.scalar import DEFAULT_SCALAR_REGISTRY
+
+    if isinstance(item_type, StrawberryOptional):
+        item_type = item_type.of_type
+
+    # values of enums and of the built-in scalars, unless they are mapped to
+    # other scalars, don't hold dicts or lists
+    if isinstance(item_type, StrawberryEnumDefinition) or has_enum_definition(
+        item_type
+    ):
+        return list(value)
+
+    if item_type in _BUILTIN_SCALARS and scalar_registry.get(
+        item_type
+    ) is DEFAULT_SCALAR_REGISTRY.get(item_type):
+        return list(value)
+
+    return [_copy_containers(item) for item in value]
+
+
 @dataclasses.dataclass(frozen=True)
 class InputContext:
     """Passed to `StrawberryObjectDefinition.from_input` when building an input."""
@@ -293,7 +358,7 @@ def convert_argument(
             # the items don't need converting, but the list is still copied:
             # graphql-core gives the same default to every request that omits
             # the value, so changes to it would leak into the next requests
-            return list(value_list)
+            return _copy_leaf_list(value_list, type_.of_type, scalar_registry)
 
         return [
             convert_argument(
@@ -312,7 +377,7 @@ def convert_argument(
                     f'Value cannot represent a GlobalID: "{value}".'
                 ) from error
 
-        return value
+        return _copy_containers(value)
 
     if isinstance(type_, LazyType):
         return convert_argument(
